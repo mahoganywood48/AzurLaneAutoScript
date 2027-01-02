@@ -1,4 +1,6 @@
-from datetime import timedelta
+import os
+import time
+from datetime import datetime, timedelta
 
 from module.base.timer import Timer
 from module.base.utils import *
@@ -19,6 +21,15 @@ MISSION_LIST_SLOT_OFFSETS = [
     (-20, 289, 20, 389)
 ]
 
+# Timing test: search "Collect" in 1 slot and in 4 slots on the same screenshot
+MISSION_FINISH_OFFSETS = {
+    1: (-20, -20, 20, 20),
+    4: (-20, -20, 20, 400),
+}
+# Distance between 2 slots, in pixels
+MISSION_SLOT_HEIGHT = 113
+SLOT_TIMING_LOG = './log/os_mission_slot_timing.csv'
+
 
 class MissionAtCurrentZone(Exception):
     pass
@@ -26,6 +37,8 @@ class MissionAtCurrentZone(Exception):
 
 class MissionHandler(GlobeOperation, ZoneManager):
     _os_exchange_mission_claimed = False
+    _slot_timing_order = (1, 4)
+    _slot_timing_rows = []
 
     def get_mission_zone(self):
         """
@@ -49,6 +62,56 @@ class MissionHandler(GlobeOperation, ZoneManager):
     def is_in_os_mission(self):
         return self.appear(MISSION_CHECK, offset=(20, 20))
 
+    def appear_mission_finish(self):
+        """
+        Search "Collect" in 1 slot and in 4 slots, and measure the time cost of both.
+        Call slot_timing_write() afterwards to write them into log.
+
+        Returns:
+            bool: Result of 4 slots, the result of 1 slot is only logged
+        """
+        # Load template first, so the first search won't be slower
+        MISSION_FINISH.ensure_template()
+        date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        found = {}
+        rows = []
+        for slot in self._slot_timing_order:
+            start = time.perf_counter()
+            found[slot] = self.appear(MISSION_FINISH, offset=MISSION_FINISH_OFFSETS[slot])
+            duration = time.perf_counter() - start
+            rows.append((date, slot, f'{duration * 1000:.3f}', found[slot]))
+        self._slot_timing_rows = rows
+        # Swap the order in the next loop, in case the second search is always faster or slower
+        self._slot_timing_order = self._slot_timing_order[::-1]
+
+        return found[4]
+
+    def slot_timing_write(self, clicked=False):
+        """
+        Write the last result of appear_mission_finish() into log.
+
+        Args:
+            clicked (bool): If "Collect" is clicked in this loop
+        """
+        clicked_slot = ''
+        if clicked:
+            # How far the clicked button is below the button in slot 1
+            distance = MISSION_FINISH.button[1] - MISSION_FINISH._button[1]
+            clicked_slot = int(round(distance / MISSION_SLOT_HEIGHT)) + 1
+
+        try:
+            is_new = not os.path.exists(SLOT_TIMING_LOG)
+            with open(SLOT_TIMING_LOG, 'a', encoding='utf-8') as f:
+                if is_new:
+                    f.write('date,slot,duration_ms,found,clicked_slot\n')
+                for date, slot, duration, found in self._slot_timing_rows:
+                    # Only the search in 4 slots decides the click
+                    f.write(f'{date},{slot},{duration},{found},{clicked_slot if slot == 4 else ""}\n')
+        except OSError as e:
+            # The file might be locked by another program like Excel
+            logger.warning(f'Unable to write {SLOT_TIMING_LOG}: {e}')
+        self._slot_timing_rows = []
+
     def os_mission_enter(self):
         """
         Enter mission list and claim mission reward.
@@ -62,9 +125,10 @@ class MissionHandler(GlobeOperation, ZoneManager):
         for _ in self.loop():
             # End
             if self.is_in_os_mission() \
-                    and not self.appear(MISSION_FINISH, offset=(-20, -20, 20, 400)):
+                    and not self.appear_mission_finish():
                 # Either no exchange mission or not enough currency to finish it.
                 # Wait to confirm, missions might not be loaded so fast.
+                self.slot_timing_write()
                 if confirm_timer.reached():
                     logger.info('No OS exchange mission to claim.')
                     break
@@ -78,7 +142,10 @@ class MissionHandler(GlobeOperation, ZoneManager):
                     confirm_timer.reset()
                     continue
             # Offset covers all 4 visible slots
-            if self.appear_then_click(MISSION_FINISH, offset=(-20, -20, 20, 400), interval=2):
+            clicked = self.appear_then_click(MISSION_FINISH, offset=(-20, -20, 20, 400), interval=2)
+            if self._slot_timing_rows:
+                self.slot_timing_write(clicked)
+            if clicked:
                 confirm_timer.reset()
                 continue
             # This also matches the network reconnection popup,
